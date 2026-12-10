@@ -1,0 +1,10 @@
+[build-system]
+requires = []
+build-backend = ""
+
+[project]
+name = "decoction-kettle-merge"
+version = "0.1.0"
+description = "Multi-kettle herbal decoction concentration batch alignment and late-assay retraction engine"
+requires-python = ">=3.11"
+dependencies = []

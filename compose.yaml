@@ -1,0 +1,11 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18366:8000"
+    environment:
+      - PYTHONPATH=/app/src
+      - DECOCTION_DB_PATH=/tmp/decoction_kettle.db
+    command: ["python3", "-m", "decoction_kettle_merge.cli", "serve", "--host", "0.0.0.0", "--port", "8000"]

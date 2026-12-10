@@ -1,0 +1,39 @@
+{
+  "active_recipe": "v1",
+  "recipes": {
+    "v1": {
+      "brix_scales": [1.0, 1.0, 1.0, 1.0],
+      "weights": [0.12, 0.08, -0.05, 0.04],
+      "bias": 0.0
+    },
+    "v2": {
+      "brix_scales": [1.15, 0.95, 1.05, 0.9],
+      "weights": [0.18, 0.1, -0.04, 0.06],
+      "bias": 0.05
+    }
+  },
+  "schedule": {
+    "base_lr": 0.08,
+    "decay_gamma": 0.95,
+    "max_grad_norm": 5.0,
+    "l2_reg": 0.0001
+  },
+  "drift_fence": {
+    "max_residual_z": 3.5,
+    "outlier_temp": 1.5,
+    "min_active_ratio": 0.1,
+    "max_weight_drift": 2.0
+  },
+  "sensor_bounds": {
+    "brix_min": 0.0,
+    "brix_max": 95.0,
+    "density_min": 0.8,
+    "density_max": 1.8,
+    "steam_min": 0.0,
+    "vacuum_min": 0.0,
+    "vacuum_max": 150.0,
+    "target_min": 0.0,
+    "target_max": 98.0,
+    "zero_var_eps": 1e-12
+  }
+}
