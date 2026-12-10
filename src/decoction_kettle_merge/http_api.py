@@ -18,6 +18,11 @@ from decoction_kettle_merge.kettle_batch_ingest.contracts import (
     BatchIngestError,
     KettleAssayRecord,
 )
+from decoction_kettle_merge.shift_handoff_attribution import (
+    ConflictPolicy,
+    CorrectionRequest,
+    ShiftHandoffError,
+)
 
 
 REGISTERED_ROUTES = (
@@ -28,6 +33,9 @@ REGISTERED_ROUTES = (
     {"method": "POST", "path": "/api/v1/batches/ingest-commit"},
     {"method": "POST", "path": "/api/v1/batches/retract"},
     {"method": "POST", "path": "/api/v1/recipes/rollback"},
+    {"method": "POST", "path": "/api/v1/shift-handoff/attribute"},
+    {"method": "POST", "path": "/api/v1/shift-handoff/correct"},
+    {"method": "POST", "path": "/api/v1/shift-handoff/settle"},
 )
 
 
@@ -125,13 +133,67 @@ class DecoctionApiRouter:
                 res = self.coordinator.rollback_version(target_ver, expected_lock_rev=expected_rev)
                 return int(HTTPStatus.OK), res
 
+            if verb == "POST" and path == "/api/v1/shift-handoff/attribute":
+                shifts = payload.get("shifts", [])
+                events = payload.get("events", [])
+                if not isinstance(shifts, list) or not shifts or not isinstance(events, list) or not events:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": "non-empty shifts and events lists are required",
+                    }
+                policy_raw = str(payload.get("conflict_policy", ConflictPolicy.HOLD_PENDING.value))
+                try:
+                    policy = ConflictPolicy(policy_raw)
+                except ValueError:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": f"unknown conflict_policy: {policy_raw!r}",
+                    }
+                res = self.coordinator.attribute_shift_intake(
+                    shifts=shifts,
+                    events=events,
+                    conflict_policy=policy,
+                )
+                return int(HTTPStatus.OK), res
+
+            if verb == "POST" and path == "/api/v1/shift-handoff/correct":
+                run_id = str(payload.get("run_id", "")).strip()
+                target_shift = str(payload.get("target_shift_id", "")).strip()
+                evidence = str(payload.get("evidence_ref", "")).strip()
+                if not run_id or not target_shift or not evidence:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": "run_id, target_shift_id, and evidence_ref are all required",
+                    }
+                correction_id = payload.get("correction_id")
+                res = self.coordinator.correct_shift_attribution(
+                    CorrectionRequest(
+                        run_id=run_id,
+                        target_shift_id=target_shift,
+                        evidence_ref=evidence,
+                        reason=str(payload.get("reason", "")),
+                    ),
+                    correction_id=str(correction_id) if correction_id is not None else None,
+                )
+                return int(HTTPStatus.OK), res
+
+            if verb == "POST" and path == "/api/v1/shift-handoff/settle":
+                shift_id = str(payload.get("shift_id", "")).strip()
+                if not shift_id:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": "shift_id is required",
+                    }
+                res = self.coordinator.settle_shift(shift_id)
+                return int(HTTPStatus.OK), res
+
             return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "path": path}
 
         except (OptimisticLockError, StaleVersionFenceError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": "conflict", "detail": str(exc)}
         except RecipeNotFoundError as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": "recipe_not_found", "detail": str(exc)}
-        except (BatchIngestError, KeyError, TypeError, ValueError) as exc:
+        except (BatchIngestError, ShiftHandoffError, KeyError, TypeError, ValueError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": "invalid_request", "detail": str(exc)}
 
 

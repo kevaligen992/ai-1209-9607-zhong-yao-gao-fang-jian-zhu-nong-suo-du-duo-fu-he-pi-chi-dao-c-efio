@@ -17,6 +17,8 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli demo
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli bench --items 400
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli fault-replay
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli shift-handoff
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli shift-bench --items 800
 
 # 3. Start local stdlib HTTP API server
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli serve --host 0.0.0.0 --port 8000
@@ -29,6 +31,7 @@ PYTHONPATH=src python3 -m decoction_kettle_merge.cli serve --host 0.0.0.0 --port
 - **确定性分片归约**：保证逐条、微批、全批、任意乱序重排与多釜线分片归约下的梯度与特征统计严格等价。
 - **步进权重累积与异常釜抑制**：绑定配方规程版本执行 L2 裁剪与学习率衰减步进，并通过蒸汽突涌残差门控降低异常釜权重、阻断陈旧版本状态复用。
 - **SQLite WAL 规程台账与迟到撤回**：支持乐观锁并发控制、幂等提交去重、迟到化验记录撤回重算以及浓缩规程版本回滚隔离。
+- **收釜跨班次归属与交班裁定**：设备时钟偏差导致釜次跨交班边界时，每个釜次只在一个班次入账；时钟顺序与到达顺序冲突且无凭据时裁定「暂留待核」或「按到达顺序临时归属」，未证实结果不得结班。越界记录只登记不补齐；证据更正仅重算相关班次，独立 WAL 台账保证重试/恢复只生效一次。
 
 ## 快速运行
 
@@ -44,6 +47,12 @@ PYTHONPATH=src python3 -m decoction_kettle_merge.cli bench --items 800
 
 # 运行不变量与故障回放
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli fault-replay
+
+# 运行跨班次归属、证据更正与结班演示
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli shift-handoff
+
+# 运行 800 釜跨班次归属时延/内存基准（三倍预算校验）
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli shift-bench --items 800
 
 # 启动标准库 HTTP 服务（容器默认映射宿主机 18366 -> 8000）
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli serve --host 0.0.0.0 --port 8000

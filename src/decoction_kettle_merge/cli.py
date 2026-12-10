@@ -13,6 +13,12 @@ from decoction_kettle_merge.coordinator import DecoctionCoordinator
 from decoction_kettle_merge.http_api import create_server
 from decoction_kettle_merge.kettle_batch_ingest.contracts import KettleAssayRecord
 from decoction_kettle_merge.kettle_retract_probe.service import KettleRetractProbe
+from decoction_kettle_merge.shift_handoff_attribution import (
+    ConflictPolicy,
+    CorrectionRequest,
+    ShiftWindow,
+    run_shift_handoff_bench,
+)
 
 
 def run_demo() -> dict[str, object]:
@@ -89,6 +95,73 @@ def run_fault_replay() -> dict[str, object]:
     return payload
 
 
+def run_shift_handoff() -> dict[str, object]:
+    """Demo cross-shift attribution: clock-skew conflict, hold, evidence correction, settlement."""
+    from decoction_kettle_merge.shift_handoff_attribution import KettleIntakeEvent
+
+    shifts = [
+        ShiftWindow("shift-A", 0.0, 1000.0),
+        ShiftWindow("shift-B", 1000.0, 2000.0),
+    ]
+    events = [
+        # Same kettle, arrival order says run-2 came second, but skewed clock stamps it before run-1.
+        KettleIntakeEvent("run-1", "K-01", "line-A", device_ts=990.0, arrival_seq=0, arrival_ts=995.0, brix_pct=40.0),
+        KettleIntakeEvent("run-2", "K-01", "line-A", device_ts=980.0, arrival_seq=1, arrival_ts=1005.0, brix_pct=42.5),
+        KettleIntakeEvent("run-3", "K-02", "line-A", device_ts=1200.0, arrival_seq=2, arrival_ts=1210.0, brix_pct=44.0),
+        KettleIntakeEvent("run-oor", "K-03", "line-A", device_ts=2600.0, arrival_seq=3, arrival_ts=2605.0, brix_pct=50.0),
+    ]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = str(Path(tmpdir) / "shift_handoff.db")
+        coord = DecoctionCoordinator(db_path=db_file)
+        try:
+            held = coord.attribute_shift_intake(
+                shifts=shifts,
+                events=events,
+                conflict_policy=ConflictPolicy.HOLD_PENDING,
+            )
+            blocked = coord.settle_shift("shift-A")
+            coord.correct_shift_attribution(
+                CorrectionRequest(
+                    run_id="run-1",
+                    target_shift_id="shift-A",
+                    evidence_ref="paper-batch-log-2026-12-10",
+                    reason="manual batch log confirms run-1 was handed over inside shift-A",
+                ),
+                correction_id="demo-corr-run-1",
+            )
+            correction = coord.correct_shift_attribution(
+                CorrectionRequest(
+                    run_id="run-2",
+                    target_shift_id="shift-B",
+                    evidence_ref="paper-batch-log-2026-12-10",
+                    reason="manual batch log proves run-2 physically arrived after handover",
+                ),
+                correction_id="demo-corr-run-2",
+            )
+            retry = coord.correct_shift_attribution(
+                CorrectionRequest(
+                    run_id="run-2",
+                    target_shift_id="shift-B",
+                    evidence_ref="paper-batch-log-2026-12-10",
+                ),
+                correction_id="demo-corr-run-2",
+            )
+            settled_a = coord.settle_shift("shift-A")
+            settled_b = coord.settle_shift("shift-B")
+            return {
+                "command": "shift-handoff",
+                "journal_mode": coord.shift_ledger.journal_mode(),
+                "initial_attribution": held,
+                "settlement_blocked_while_pending": blocked,
+                "correction": correction,
+                "retry_deduplicated": retry["receipt"]["deduplicated"],
+                "settled_shift_a": settled_a,
+                "settled_shift_b": settled_b,
+            }
+        finally:
+            coord.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -103,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--items", type=int, default=800, help="Number of kettle records")
 
     sub.add_parser("fault-replay", help="Run parity and fault-isolation replay suite")
+
+    sub.add_parser("shift-handoff", help="Run cross-shift attribution, correction, and settlement demo")
+
+    shift_bench = sub.add_parser("shift-bench", help="Run O(N) latency and memory benchmark for shift attribution")
+    shift_bench.add_argument("--items", type=int, default=800, help="Number of kettle intake events")
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host address")
@@ -130,6 +208,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = run_fault_replay()
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if out.get("all_passed") else 1
+    if args.command == "shift-handoff":
+        print(json.dumps(run_shift_handoff(), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "shift-bench":
+        out = run_shift_handoff_bench(args.items).to_dict()
+        out["command"] = "shift-bench"
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if out["within_three_x_budget"] else 1
     if args.command == "serve":
         server, coordinator = create_server(host=args.host, port=args.port, db_path=args.db_path)
         try:

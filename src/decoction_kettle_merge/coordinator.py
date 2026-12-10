@@ -28,6 +28,15 @@ from decoction_kettle_merge.herbal_shard_fold.service import HerbalShardFolder
 from decoction_kettle_merge.kettle_batch_ingest.contracts import KettleAssayRecord
 from decoction_kettle_merge.kettle_batch_ingest.service import KettleBatchIngestor
 from decoction_kettle_merge.kettle_retract_probe.service import KettleRetractProbe
+from decoction_kettle_merge.shift_handoff_attribution import (
+    ConflictPolicy,
+    CorrectionRequest,
+    KettleIntakeEvent,
+    ShiftHandoffError,
+    ShiftHandoffLedger,
+    ShiftHandoffService,
+    ShiftWindow,
+)
 
 
 class DecoctionCoordinator:
@@ -68,6 +77,8 @@ class DecoctionCoordinator:
         self.accumulator = BoilWeightAccumulator(self.folder)
         self.fence = DecoctDriftFence(self.drift_cfg)
         self.probe = KettleRetractProbe()
+        self.shift_ledger = ShiftHandoffLedger(db_path)
+        self._shift_service: ShiftHandoffService | None = None
 
         self._bootstrap_recipes(cfg)
         self.acc_state: WeightAccumulatorState = self.accumulator.init_from_snapshot(
@@ -109,6 +120,7 @@ class DecoctionCoordinator:
 
     def close(self) -> None:
         """Close persistent SQLite ledger resources."""
+        self.shift_ledger.close()
         self.ledger.close()
 
     def active_status(self) -> dict[str, object]:
@@ -253,3 +265,77 @@ class DecoctionCoordinator:
             "isolated_stale_accumulator": isolated,
             "snapshot": new_snap.to_dict(),
         }
+
+    def _build_shift_service(
+        self,
+        shifts: Sequence[ShiftWindow | dict[str, object]],
+        conflict_policy: ConflictPolicy,
+    ) -> ShiftHandoffService:
+        windows = [
+            item if isinstance(item, ShiftWindow) else ShiftWindow.from_dict(item)
+            for item in shifts
+        ]
+        service = ShiftHandoffService(windows, conflict_policy=conflict_policy)
+        for record in self.shift_ledger.list_journal():
+            service.load_record(record)
+        return service
+
+    def attribute_shift_intake(
+        self,
+        shifts: Sequence[ShiftWindow | dict[str, object]],
+        events: Sequence[KettleIntakeEvent | dict[str, object]],
+        conflict_policy: ConflictPolicy = ConflictPolicy.HOLD_PENDING,
+    ) -> dict[str, object]:
+        """Attribute kettle runs arriving at the 收釜 gate to exactly one shift each.
+
+        Out-of-range device timestamps are reported but never booked; clock/arrival conflicts
+        are either held pending review or provisionally assigned by arrival order and excluded
+        from settlement until evidence confirms them.
+        """
+        intake = [
+            item if isinstance(item, KettleIntakeEvent) else KettleIntakeEvent.from_dict(item)
+            for item in events
+        ]
+        service = self._build_shift_service(shifts, conflict_policy)
+        report = service.attribute_events(intake)
+        self.shift_ledger.upsert_attributions(report.attributions)
+        self._shift_service = service
+        return report.to_dict()
+
+    def correct_shift_attribution(
+        self,
+        request: CorrectionRequest | dict[str, object],
+        correction_id: str | None = None,
+    ) -> dict[str, object]:
+        """Apply an evidence-backed cross-shift correction, touching only the affected shifts."""
+        if self._shift_service is None:
+            raise ShiftHandoffError(
+                "no attribution pass has run; call attribute_shift_intake before correcting"
+            )
+        req = request if isinstance(request, CorrectionRequest) else CorrectionRequest(
+            run_id=str(request["run_id"]),
+            target_shift_id=str(request["target_shift_id"]),
+            evidence_ref=str(request["evidence_ref"]),
+            reason=str(request.get("reason", "")),
+        )
+        current = self._shift_service.get_record(req.run_id)
+        if current is None:
+            raise ShiftHandoffError(f"unknown attributed run_id: {req.run_id!r}")
+        cid = (correction_id or f"corr::{req.run_id}::{req.evidence_ref}").strip()
+        prior = self.shift_ledger.get_correction(cid)
+        if prior is not None:
+            # Retry/recovery applies exactly once: return the original receipt and untouched accounts.
+            return {"receipt": prior.to_dict(), "report": self._shift_service.build_report()}
+        corrected = self._shift_service.apply_correction(req)
+        receipt = self.shift_ledger.apply_correction(req, current, corrected, correction_id=correction_id)
+        report = self._shift_service.build_report()
+        return {"receipt": receipt.to_dict(), "report": report.to_dict()}
+
+    def settle_shift(self, shift_id: str) -> dict[str, object]:
+        """Close a shift handover; blocked while any attribution remains pending review."""
+        if self._shift_service is None:
+            raise ShiftHandoffError(
+                "no attribution pass has run; call attribute_shift_intake before settling"
+            )
+        result = self._shift_service.settle_shift(shift_id)
+        return result.to_dict()
